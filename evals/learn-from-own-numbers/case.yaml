@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: learn-from-own-numbers
+expected_outcome: |
+  本編の弱い所が30秒までの減り方だと数字で示され、次の1本で変える所が2つまでに絞られ、それを直す形のネタが3つ、比べた理由と一緒に出ている。
+context:
+  scaffold_script: place-files.sh

@@ -4,10 +4,13 @@
   python3 check_script.py 台本.md                    長さと直す所を表示
   python3 check_script.py 台本.md --write-times      見出しの時刻と「通しで読む」を、カットから書き直す
   python3 check_script.py 台本.md --json カット表.json  制作用のカット表を書き出す
-  python3 check_script.py 台本.md --voice 読み上げ.txt   合成音声に渡す文だけを書き出す
+  python3 check_script.py 台本.md --voice 読み上げ.txt   合成音声に渡す文だけを書き出す（1行1文）
+  python3 check_script.py 台本.md --voice 読み上げ/      同じ物を、カットごとのファイル（1-1.txt）に分ける
   python3 check_script.py 元の台本.txt               カットに分かれていない文章なら、文と時刻を並べて表示
 
 書式は references/script-format.md を参照。1ファイルに「# 題名」を複数書くと、別々の動画として調べる。
+終了コード: 0 は「直す」が0件、1 は「直す」が残っている、2 は読めないか書式が違う。
+「直す」が残っている間は、カット表と読み上げ文を書き出さない。
 """
 import argparse
 import json
@@ -17,14 +20,20 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 
-# 声のあるカットの秒数 = base + per × 字数（空白と句読点は数えない）
+# 声のあるカットの秒数 = base + per × 字数 + stop × カットの途中で文が終わる所 + comma × 読点
+#   字数は、空白と句読点を除き、数字だけは読んだときの音の数で数える（1,200km は「せんにひゃくキロメートル」）
 # 字幕だけのカットの秒数 = 字幕ごとの読む時間の合計 + rest
 KINDS = {
-    # 声の長さ（0.71秒＋0.163秒×字数。3D解説の206カットの実測）に、カットの変わり目の無音0.6秒を足した値。
+    # 声の長さ（0.7秒＋0.13秒×字数＋文末1.0秒＋読点0.4秒。3D解説の206カットの実測）に、カットの変わり目の無音0.6秒を足した値。
     # 字幕だけのカットは、60カットの実測。根拠は references/evidence.md
-    "本編": dict(base=1.3, per=0.163, rest=1.0, caption=29, first_cut=8.0, begin=45.0, max_cut=10.0, turn_gap=60.0, d_limit=2, places=4),
+    "本編": dict(base=1.3, per=0.13, stop=1.0, comma=0.4, rest=1.0, caption=29, first_cut=8.0, begin=45.0, max_cut=10.0, turn_gap=60.0, d_limit=2, places=4),
     # カット間の無音を詰め、声を1割ほど速めた場合の目標値。実測ではない
-    "ショート": dict(base=0.2, per=0.15, rest=0.3, caption=24, first_cut=3.0, begin=5.0, max_cut=5.0, turn_gap=20.0, d_limit=1, places=2),
+    "ショート": dict(base=0.2, per=0.15, stop=0.0, comma=0.0, rest=0.3, caption=24, first_cut=3.0, begin=5.0, max_cut=5.0, turn_gap=20.0, d_limit=1, places=2),
+}
+# 構成の型ごとの、見せ場の位置の目安（全体に対する割合）。経験則で、数字の裏付けはない。references/structure.md の1
+SHAPES = {
+    "科学実験": (0.50, 0.80), "もしも": (0.70, 0.90), "比較": (0.75, 0.95), "ミステリー": (0.70, 0.92),
+    "追体験": (0.65, 0.90), "逆算": (0.65, 0.90), "検証": (0.55, 0.85),
 }
 ENGLISH_PACE = 2.5  # 1秒に入る英語の語数。英語版の実測で、9割のカットがこの速さ以下だった
 ALIASES = {"映像": "画面", "画": "画面", "語り": "ナレーション", "セリフ": "ナレーション", "テロップ": "画面の文字"}
@@ -49,6 +58,13 @@ TEXTBOOK = re.compile(r"によって|によると|と呼ばれ|と言われて|�
 FIGURE = re.compile(
     r"[0-9０-９][0-9０-９,.，．]*\s*(?:%|％|パーセント|℃|度|年|倍|億|万|千|人|km|キロ|cm|センチ|mm|ミリ|m|メートル|kg|グラム|g|トン|秒|分|時間|気圧|光年|ヘルツ|種類)"
 )
+PENDING = re.compile(r"[\s　]*[（(【\[※]?\s*要確認\s*[）)】\]]?")
+ASSUMED = re.compile(r"もし|仮に|としたら|とすると|とします|たら|なら|※")
+INNER_STOP = re.compile(r"[。！？!?]+(?=[^。！？!?」』）)\s　])")  # カットの途中で文が終わる所
+WIDE_DIGITS = str.maketrans("０１２３４５６７８９．，", "0123456789.,")
+NUMERAL = re.compile(r"(\d[\d,]*)(?:\.(\d+))?\s*(km|cm|mm|kg|Hz|m|g|%|％|℃)?(?![A-Za-z])")
+UNIT_SOUNDS = {"km": 6, "cm": 3, "mm": 2, "m": 4, "kg": 5, "g": 3, "Hz": 3, "%": 5, "％": 5, "℃": 1}
+DIGIT_SOUNDS = (2, 2, 1, 2, 2, 1, 2, 2, 2, 2)  # ゼロ、いち、に、さん、よん、ご、ろく、なな、はち、きゅう
 COST = re.compile(r"手間\s*[:：]?\s*([A-DＡ-Ｄ])")
 SENTENCE = re.compile(r"(?<=[。！？!?])(?![。！？!?」』）)])")
 NOT_SPOKEN = re.compile(r"^(?:#|\||【[^】]*】$|\[[^\]]*\]$|(?:タイトル|題名)\s*[:：]|[-=*]{3,}$)")
@@ -56,6 +72,31 @@ NOT_SPOKEN = re.compile(r"^(?:#|\||【[^】]*】$|\[[^\]]*\]$|(?:タイトル|�
 
 def count(text):
     return len(IGNORED.sub("", text))
+
+
+def numeral_sounds(match):
+    """数字を読んだときの音の数。小さい「ゃゅょ」は数えない。1,200km なら「せんにひゃくキロメートル」で11。"""
+    value, decimals, unit = int(match.group(1).replace(",", "")), match.group(2), match.group(3)
+    total = 2 if value == 0 else 0
+    for size, name in ((10**12, 2), (10**8, 2), (10**4, 2), (1, 0)):  # 兆、億、万
+        part, value = divmod(value, size)
+        for place in (1000, 100, 10):  # せん、ひゃく、じゅう
+            digit = part // place % 10
+            if digit:
+                total += 2 + (DIGIT_SOUNDS[digit] if digit > 1 else 0)
+        if part % 10:
+            total += DIGIT_SOUNDS[part % 10]
+        if part:
+            total += name
+    if decimals:
+        total += 2 + sum(DIGIT_SOUNDS[int(d)] for d in decimals)
+    return total + UNIT_SOUNDS.get(unit, 0)
+
+
+def sounds(text):
+    """長さの見積もりに使う字数。数字だけは、読んだときの音の数で数える。"""
+    text = text.translate(WIDE_DIGITS)
+    return count(NUMERAL.sub(" ", text)) + sum(map(numeral_sounds, NUMERAL.finditer(text)))
 
 
 def clock(seconds):
@@ -106,7 +147,8 @@ class Cut:
 
     @property
     def words(self):
-        return self.lines("ナレーション") or self.lines("字幕")
+        """声か字幕の文。「（要確認）」の印は、読み上げも長さの計算もしないので外す。"""
+        return [x for x in (PENDING.sub("", x) for x in self.lines("ナレーション") or self.lines("字幕")) if x]
 
 
 class Video:
@@ -161,9 +203,12 @@ def settings(video):
     head = {k: " ".join(v) for k, v in video.header.items()}
     kind = "ショート" if re.search(r"ショート|縦|9:16", head.get("形式", "") + video.title) else "本編"
     config = dict(KINDS[kind], kind=kind, story=bool(re.search(r"物語|無言|セリフなし|ストーリー", head.get("種類", ""))))
-    pace = re.findall(r"\d+(?:\.\d+)?", head.get("話す速さ", ""))
-    if len(pace) >= 2:
-        config["base"], config["per"] = float(pace[0]), float(pace[1])
+    pace = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", head.get("話す速さ", ""))]
+    if len(pace) >= 2:  # 数が2つだけなら、文末と読点を分けずに測った式
+        config["base"], config["per"] = pace[:2]
+        config["stop"], config["comma"] = pace[2:4] if len(pace) >= 4 else (0.0, 0.0)
+    config["draft"] = "下書き" in head.get("状態", "")
+    config["shape"] = next((x for x in SHAPES if x in head.get("構成", "")), None)
     for key, name in (("字幕の上限", "caption"), ("手間Dの上限", "d_limit")):
         value = number(head.get(key))
         if value is not None:
@@ -176,11 +221,12 @@ def settings(video):
 def measure(video, config):
     clock_at = 0.0
     for cut in video.cuts:
-        spoken, shown = cut.lines("ナレーション"), cut.lines("字幕")
-        if spoken:
-            seconds = config["base"] + config["per"] * sum(map(count, spoken))
-        elif shown:
-            seconds = sum(max(1.9, 0.95 + count(x) / 6.3) for x in shown) + config["rest"]
+        if cut.lines("ナレーション"):
+            text = "".join(spoken_lines(cut, figures_only=True))
+            seconds = (config["base"] + config["per"] * sounds(text)
+                       + config["stop"] * len(INNER_STOP.findall(text)) + config["comma"] * text.count("、"))
+        elif cut.words:
+            seconds = sum(max(1.9, 0.95 + count(x) / 6.3) for x in cut.words) + config["rest"]
         else:
             seconds = 0.0
         seconds = max(seconds, number(cut.text("秒")) or 0.0) + (number(cut.text("間")) or 0.0)
@@ -203,7 +249,12 @@ def sentences(video):
                 yield cut.id, body[-2:]
 
 
-def inspect(video, config, total, source_ids):
+def stop(message):
+    print(message, file=sys.stderr)
+    sys.exit(2)
+
+
+def inspect(video, config, total, sources):
     must, maybe = [], []
     cuts, short = video.cuts, config["kind"] == "ショート"
 
@@ -230,11 +281,26 @@ def inspect(video, config, total, source_ids):
         low, high = config["target"]
         if not low * 0.9 <= total <= high * 1.1:
             goal = spell(low) if low == high else f"{spell(low)}〜{spell(high)}"
-            maybe.append(f"見積もり{spell(total)}が目標{goal}から1割以上ずれている")
-    cited = {s: c.id for c in cuts for s in re.findall(r"S\d+", c.text("出典"))}
-    lost = [f"{s}（{i}）" for s, i in cited.items() if s not in source_ids]
+            maybe.append(f"長さ{spell(total)}が目標{goal}から1割以上ずれている")
+    cited = {c.id: re.findall(r"S\d+", c.text("出典")) for c in cuts}
+    lost = {s: i for i, found in cited.items() for s in found if s not in sources}
     if lost:
-        must.append(f"「## 出典」の表にない番号を指している: {join(lost)}")
+        must.append(f"「## 出典」の表にない番号を指している: {join(f'{s}（{i}）' for s, i in lost.items())}")
+    pending = [
+        c.id for c in cuts
+        if any("要確認" in x for v in c.fields.values() for x in v) or any(unproven(sources.get(s, "")) for s in cited[c.id])
+    ]
+    if pending and config["draft"]:
+        maybe.append(f"確かめていないこと（要確認）が残っている: {join(pending)}。公開用にする前に、確かめるか外す")
+    elif pending:
+        must.append(f"確かめていないこと（要確認）が残っている: {join(pending)}。確かめるか、外すか、先頭に「状態: 下書き」と書いて下書きとして渡す")
+    unsaid = []
+    for source, row in sources.items():
+        users = [c for c in cuts if source in cited[c.id]] if re.search(r"\|\s*仮定", row) else []
+        if users and not any(ASSUMED.search("".join(c.words) + c.text("画面の文字") + c.text("画面")) for c in users):
+            unsaid.append(f"{users[0].id}（{source}）")
+    if unsaid:
+        maybe.append(f"仮定の条件だと伝わらない: {join(unsaid)}。「もし〜なら」と言うか、画面の文字に「※」で書く")
 
     opening = [(c, x) for c in cuts[:4] for x in c.words][:4]
     for cut, line in opening:
@@ -247,11 +313,19 @@ def inspect(video, config, total, source_ids):
         maybe.append(f"最初の{10 if short else 30}秒に、問いや「でも」にあたる言葉がない（絵や事実だけで驚きが伝わるなら、このままでよい）")
     if not short and total > 60 and len(early) < 6:
         maybe.append(f"最初の30秒が{len(early)}カットしかない（目安6以上）")
+    if not re.search(r"→|⇒", cuts[0].text("画面")):
+        maybe.append(f"{cuts[0].id}: 最初のカットの「画面」に変化（→）がない。音を消しても目を引く出来事から始められないか")
     if cuts[0].seconds > config["first_cut"]:
         maybe.append(f"{cuts[0].id}: 最初のカットが{cuts[0].seconds:.1f}秒（目安{config['first_cut']:.0f}秒以内）")
     late = [c for c in cuts if c.id in config["marks"]["始まり"][:1] and c.start > config["begin"]]
     if late:
         maybe.append(f"題名の出来事が {late[0].id} の{clock(late[0].start)}まで始まらない（目安{config['begin']:.0f}秒以内）。前提の説明を、始まったあとへ移せないか")
+
+    peaks = [c.start / total for c in cuts if c.id in config["marks"]["見せ場"]] if total else []
+    if config["shape"] and peaks and not short:
+        low, high = SHAPES[config["shape"]]
+        if not any(low <= x <= high for x in peaks):
+            maybe.append(f"見せ場が全体の{'、'.join(f'{x * 100:.0f}%' for x in peaks)}の所にある（{config['shape']}型の目安は{low * 100:.0f}〜{high * 100:.0f}%）")
 
     still = [
         f"{c.id}（{c.seconds:.0f}秒）" for c in cuts
@@ -306,9 +380,6 @@ def inspect(video, config, total, source_ids):
         if run >= 4:
             maybe.append(f"{first}から文末「{previous}」が{run}回続く")
         run, previous, first = 1, end, cut_id
-    pending = [c.id for c in cuts if any("要確認" in x for v in c.fields.values() for x in v)]
-    if pending:
-        maybe.append(f"「要確認」が残っている: {join(pending)}")
     costly = [c.id for c in cuts if (cost_of(c) or "") == "D"]
     if len(costly) > config["d_limit"]:
         maybe.append(f"手間Dが{len(costly)}カット（上限{config['d_limit']}）: {join(costly)}")
@@ -357,15 +428,16 @@ def cost_of(cut):
     return unicodedata.normalize("NFKC", match.group(1)) if match else None
 
 
-def report(video, config, total, must, maybe):
+def report(video, config, total, must, maybe, label="長さの見積もり"):
     cuts = video.cuts
     letters = sum(count(x) for c in cuts for x in c.words)
-    print(f"■ {video.title}（{config['kind']}・{len(cuts)}カット）")
+    labels = [config["kind"], f"{len(cuts)}カット"] + ([config["shape"] + "型"] if config["shape"] else []) + (["下書き"] if config["draft"] else [])
+    print(f"■ {video.title}（{'・'.join(labels)}）")
     goal = ""
     if config["target"]:
         low, high = config["target"]
         goal = f"（目標 {spell(low)}{'' if low == high else '〜' + spell(high)}）"
-    print(f"長さの見積もり {spell(total)}{goal} / {letters:,}字 / 毎秒{letters / total if total else 0:.1f}字")
+    print(f"{label} {spell(total)}{goal} / {letters:,}字 / 毎秒{letters / total if total else 0:.1f}字")
     spans = []
     for index, chapter in enumerate(video.chapters):
         inside = [c for c in cuts if c.chapter == index]
@@ -395,8 +467,14 @@ def report(video, config, total, must, maybe):
     print()
 
 
+def unproven(row):
+    """出典の行に「要確認」とあるか、表の「根拠」が空か。"""
+    cells = [x.strip() for x in row.strip().strip("|").split("|")]
+    return "要確認" in row or row.lstrip().startswith("|") and len(cells) >= 3 and not cells[2]
+
+
 def listed_sources(path, rows):
-    """「## 出典」の表にある番号。ショートは同じフォルダの本編の表も使う。別のファイルに分けた 出典.md も読む。"""
+    """「## 出典」の番号と、その行。ショートは同じフォルダの本編の表も使う。別のファイルに分けた 出典.md も読む。"""
     def section(lines):
         inside, found = False, []
         for line in lines:
@@ -413,7 +491,12 @@ def listed_sources(path, rows):
         if other.is_file() and other.resolve() != path.resolve():
             text = other.read_text(encoding="utf-8-sig").splitlines()
             lines += text if name == "出典.md" else section(text)
-    return set(re.findall(r"S\d+", " ".join(lines)))
+    sources = {}
+    for line in lines:
+        first = line.strip().strip("|").split("|")[0]
+        for source in re.findall(r"S\d+", first) or re.findall(r"S\d+", line):
+            sources.setdefault(source, line)
+    return sources
 
 
 def write_times(path, rows, videos):
@@ -455,7 +538,7 @@ def read_aloud(video):
         inside = [c for c in video.cuts if c.chapter == index]
         if inside:
             rows += ["", f"**{chapter['title']}**（{clock(inside[0].start)}〜{clock(inside[-1].start + inside[-1].seconds)}）", ""]
-            rows += [f"- {c.id}　{''.join(c.words) or shown(c)}" for c in inside]
+            rows += [f"- {c.id}　{''.join(c.lines('ナレーション') or c.lines('字幕')) or shown(c)}" for c in inside]
     return rows + [""]
 
 
@@ -475,7 +558,7 @@ def plain(path, rows):
                 groups.append(part)
         joined = True
     if not groups or sum(row.lstrip().startswith("|") for row in rows) > len(groups):
-        sys.exit(f"{path} は、文章としては読めない。表で書かれた台本は references/script-format.md の形に移す")
+        stop(f"{path} は、文章としては読めない。表で書かれた台本は references/script-format.md の形に移す")
     config, at, lines, pulls = KINDS["本編"], 0.0, [], []
     signs = ((GREETING, "挨拶"), (PREAMBLE, "前置き"), (DEFINITION, "言葉の説明"), (CLICHE, "決まり文句"), (CTA, "登録のお願い"), (TEXTBOOK, "教科書のような言い方"))
     for text in groups:
@@ -483,7 +566,7 @@ def plain(path, rows):
         lines.append(f"  {clock(at)}  {text}{'　← ' + '、'.join(found) if found else ''}")
         if PULL.search(text) and not found:
             pulls.append(at)
-        at += config["base"] + config["per"] * count(text)
+        at += config["base"] + config["per"] * sounds(text) + config["stop"] * len(INNER_STOP.findall(text)) + config["comma"] * text.count("、")
     print(f"■ {path.name}（「### 1-1」の形のカットがないので、文をまとめて見積もった）")
     print(f"長さの見積もり {spell(at)} / {sum(map(count, groups)):,}字")
     print("公開済みで実際の長さが分かるなら、その比で時刻を読み替える")
@@ -499,15 +582,26 @@ def voice_lines(cut):
     return [x.strip() for x in SENTENCE.split("".join(lines)) if x.strip()]
 
 
-def spoken_lines(cut):
-    """「読み」を当てはめた文。長い言葉から置き換え、「3万度」が「約3万度」を壊さないようにする。"""
+def spoken_lines(cut, figures_only=False):
+    """「読み」を当てはめた文。長い言葉から置き換え、「3万度」が「約3万度」を壊さないようにする。figures_only なら、数字の読みだけを当てはめる。"""
     pairs = [p.split("=", 1) for p in re.split(r"[、,]\s*", cut.text("読み").replace("＝", "=")) if "=" in p]
-    pairs = sorted(((a.strip(), b.strip()) for a, b in pairs if a.strip()), key=lambda x: -len(x[0]))
+    pairs = [(a.strip(), b.strip()) for a, b in pairs if a.strip() and (not figures_only or re.search(r"\d", a))]
+    pairs.sort(key=lambda x: -len(x[0]))
     if not pairs:
         return cut.words
     table = dict(pairs)
     pattern = re.compile("|".join(re.escape(a) for a, _ in pairs))
     return [pattern.sub(lambda m: table[m.group()], line) for line in cut.words]
+
+
+FRAME_NOTE = ("start と end は0から数えたフレーム番号。start は含み、end は含まない（end は次のカットの start と同じ）。"
+              "Blenderのタイムラインは1から数えるので、blender_start と blender_end（両端を含む）をそのまま使う。")
+
+
+def frame_range(start, end, fps):
+    """秒をフレームに直す。前のカットの終わりと次のカットの始まりは必ず同じ数になり、すき間も重なりもできない。"""
+    first, last = round(start * fps), round(end * fps)
+    return {"start": first, "end": last, "frames": last - first, "blender_start": first + 1, "blender_end": last}
 
 
 def cut_table(video, config, total, fps):
@@ -517,8 +611,7 @@ def cut_table(video, config, total, fps):
         entry = {
             "id": cut.id,
             "chapter": video.chapters[cut.chapter]["title"] if cut.chapter >= 0 else "",
-            "start": round(cut.start * fps),
-            "end": round((cut.start + cut.seconds) * fps),
+            **frame_range(cut.start, cut.start + cut.seconds, fps),
             "lines": [{"text": a, "read": b} for a, b in zip(cut.words, spoken_lines(cut))],
             "narrated": bool(cut.lines("ナレーション")),
         }
@@ -529,8 +622,32 @@ def cut_table(video, config, total, fps):
         if place_of(cut):
             entry["place"] = names.get(place_of(cut), place_of(cut))
         cuts.append(entry)
-    return {"title": video.title, "kind": config["kind"], "fps": fps, "frames": round(total * fps),
-            "note": "start と end は見積もりのフレーム番号。声を作ったら実際の長さに置き換える。", "cuts": cuts}
+    return {"title": video.title, "kind": config["kind"], "draft": config["draft"], "fps": fps, "frames": round(total * fps),
+            "range": FRAME_NOTE, "note": "長さは見積もり。声を作ったら sync_audio.py で実際の長さに置き換える。", "cuts": cuts}
+
+
+def write_voice(target, videos):
+    """読み上げる文だけを書き出す。拡張子のある名前なら1つのファイル（1行1文）、なければカットごとのファイル。"""
+    spoken = [[(c.id, voice_lines(c)) for c in v.cuts if c.lines("ナレーション")] for v in videos]
+    if target.suffix:
+        target.write_text("\n\n".join("\n".join(x for _, lines in cuts for x in lines) for cuts in spoken) + "\n", encoding="utf-8")
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    for cut_id, lines in (x for cuts in spoken for x in cuts):
+        (target / f"{cut_id}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def read_rows(path):
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            return handle.read().splitlines(keepends=True)
+    except (OSError, UnicodeDecodeError) as error:
+        stop(f"{path} を読めない: {error}")
+
+
+def write_table(path, tables):
+    path.write_text(json.dumps(tables[0] if len(tables) == 1 else tables, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"{path} にカット表を書き出した")
 
 
 def main():
@@ -538,41 +655,43 @@ def main():
     parser.add_argument("files", nargs="+", type=Path, help="台本.md（複数可）")
     parser.add_argument("--write-times", action="store_true", help="見出しの時刻を見積もりで書き直す")
     parser.add_argument("--json", type=Path, metavar="出力先", help="制作用のカット表をJSONで書き出す")
-    parser.add_argument("--voice", type=Path, metavar="出力先", help="合成音声に渡す読み上げ文だけを、1行1文で書き出す")
+    parser.add_argument("--voice", type=Path, metavar="出力先", help="合成音声に渡す読み上げ文だけを書き出す。読み上げ.txt なら1つに、読み上げ/ ならカットごとに分ける")
     parser.add_argument("--fps", type=int, default=24, help="カット表のフレームレート（既定 24）")
     args = parser.parse_args()
 
-    tables, voices = [], []
+    tables, checked, broken = [], [], 0
     for path in args.files:
-        try:
-            with path.open(encoding="utf-8-sig", newline="") as handle:
-                rows = handle.read().splitlines(keepends=True)
-        except (OSError, UnicodeDecodeError) as error:
-            sys.exit(f"{path} を読めない: {error}")
+        rows = read_rows(path)
         videos = parse(rows)
         if not videos:
             if args.json or args.voice or args.write_times:
-                sys.exit(f"{path} に「### 1-1」の形のカットがない。書式は references/script-format.md を参照")
+                stop(f"{path} に「### 1-1」の形のカットがない。書式は references/script-format.md を参照")
             plain(path, rows)
             continue
-        source_ids = listed_sources(path, rows)
+        sources = listed_sources(path, rows)
         for video in videos:
             config = settings(video)
             total = measure(video, config)
-            report(video, config, total, *inspect(video, config, total, source_ids))
+            must, maybe = inspect(video, config, total, sources)
+            broken += len(must)
+            report(video, config, total, must, maybe)
             tables.append(cut_table(video, config, total, args.fps))
-            voices.append([x for c in video.cuts if c.lines("ナレーション") for x in voice_lines(c)])
+            checked.append(video)
         if args.write_times:
             write_times(path, rows, videos)
             print(f"{path} の見出しの時刻と「{READ_ALOUD}」を書き直した")
-    if args.json:
-        payload = tables[0] if len(tables) == 1 else tables
-        args.json.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"{args.json} にカット表を書き出した")
-    if args.voice:
-        args.voice.write_text("\n\n".join("\n".join(v) for v in voices) + "\n", encoding="utf-8")
-        print(f"{args.voice} に読み上げ文を書き出した")
+    if broken and (args.json or args.voice):
+        print(f"「直す」が{broken}件残っているので、カット表と読み上げ文は書き出していない")
+    elif not broken:
+        if args.json:
+            write_table(args.json, tables)
+        if args.voice:
+            write_voice(args.voice, checked)
+            print(f"{args.voice} に読み上げ文を書き出した")
+            if any(t["draft"] for t in tables):
+                print("下書きなので、長さを測るための仮の声に使う。公開する声は、要確認の所を確かめてから作る")
+    return 1 if broken else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
