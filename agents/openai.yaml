@@ -1,0 +1,4 @@
+interface:
+  display_name: "YouTube 3Dアニメ台本"
+  short_description: "伸びた動画の調査から、Blender 3Dアニメの本編とショートの台本まで作る"
+  default_prompt: "$youtube-3d-animation-script を使い、次の題材で3Dアニメ動画の台本を作ってください。題材: "

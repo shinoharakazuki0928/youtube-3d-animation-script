@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: ideas-from-channel-lists
+expected_outcome: |
+  2つのチャンネルそれぞれの普段の再生数に対する倍率を根拠に、1人で1週間以内に作れるネタが3つ出て、どれから作るかの推薦がある。
+context:
+  scaffold_script: place-files.sh

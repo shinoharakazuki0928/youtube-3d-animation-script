@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: fix-weak-script
+expected_outcome: |
+  挨拶と定義の冒頭を捨てて最初の30秒を作り直し、「太陽の表面と同じ温度」と「高い木の下に入る」の2つの誤りを直した3D用の台本と、変えた所の一覧ができる。
+context:
+  scaffold_script: place-files.sh
